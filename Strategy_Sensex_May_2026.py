@@ -3782,10 +3782,11 @@ while x == 1:
                     IS_ATM_STRIKE_SHIFT = True
                     atmStrikeNotShiftedCount = 1
                     avgOiPcrList2 = avgOiPcrList2[-1:]; avgOiPcr9List2 = avgOiPcr9List2[-1:]
-                    # Strike moved -> the PCR trend continuity breaks. Clear the series (a FRESH
-                    # start) and zero the winstreak so the smart-exit check rebuilds from scratch;
-                    # a clean 3-value rise from here is trusted immediately (fresh-start exception).
-                    _pcr_raw_series = []
+                    # Strike moved -> the PCR trend continuity breaks. Keep ONLY this cycle's
+                    # latest value (same as avgOiPcrList2[-1:] above — never empty) as the first
+                    # value of the FRESH run, and zero the winstreak. A clean 3-value rise built
+                    # from here is trusted immediately (fresh-start exception).
+                    _pcr_raw_series = _pcr_raw_series[-1:]
                     _pcr_inc_winstreak = 0; _pcr_dec_winstreak = 0
             else:
                 mapStrike[ATM_STRIKE] = ATM_STRIKE
