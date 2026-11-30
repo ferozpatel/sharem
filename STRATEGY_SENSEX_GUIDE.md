@@ -138,9 +138,13 @@ Both derive from the **same sizing median**, so they always agree.
 - Both smart exits only run **before the first ladder rung locks** (`not ladderActive`); once the
   SL is trailing in profit the ladder manages the exit.
 
-### One-trade-per-day summary
-- Real **SL** → day ends. **Target / ladder win** → day ends. **Smart exit** → re-arm (up to 2),
-  then day ends. Logged at EOD as `DAILY_SUMMARY: ... SLCount= TargetCount=`.
+### Trades-per-day summary (`MAX_SL_PER_DAY = 2`)
+- 1st trade **TARGET / ladder win** → day ends (`st=-1`), no 2nd trade.
+- 1st trade **SL** → `slCount=1`, allow a **2nd trade** (gate = `slCount != MAX_SL_PER_DAY`).
+- 2nd trade **SL** → `slCount=2` → day ends. 2nd trade **TARGET** → day ends.
+- **Smart exits** are separate: re-arm via `smartExitCount` (up to `SMART_EXIT_MAX_PER_DAY=2`),
+  do NOT touch slCount/targetCount.
+- Logged at EOD as `DAILY_SUMMARY: ... SLCount= TargetCount=`.
 
 ---
 
@@ -192,6 +196,7 @@ candidate         = min(5-candle median, structural_median)
 | `SR_STRUCTURAL_MEDIAN_ENABLED` | True | compute + log structural median |
 | `SR_STRUCTURAL_MEDIAN_APPLY` | True | LIVE — sizing uses min(5-candle, structural) |
 | `SR_TARGET_BUFFER` / `SR_BAND_WIDTH` | 15 / 500 | structural buffer / band |
+| `MAX_SL_PER_DAY` | 2 | SLs allowed/day; target ends day, SL allows a 2nd trade |
 | `RUPEE_NET_SL_ENABLED` | False | net-rupee stop disabled |
 | `FIXED_RISK_PER_TRADE` | 7000 | ₹ net risk per trade |
 | `MAX_TGT_PREMIUM_FRACTION` | 0.75 | target-reachability cap |

@@ -181,11 +181,16 @@ TARGET_MULT_BULL = 4.25
 SL_MULT_BEAR = 2.0
 TARGET_MULT_BEAR = 4.25
 
-# ONE TRADE PER DAY (user, 2026-10-end): the day ends after the FIRST completed
-# trade, win OR loss. A TARGET win already stops re-entry (st = -1). A LOSS now
-# also stops the day: the entry gate requires slCount != 1, so the single
-# allowed SL (slCount 0 -> 1) halts all further entries for the session.
-# (Previously slCount != 2 allowed a re-entry after the first SL.)
+# TRADES PER DAY (user, 2026-11-end): a TARGET win ENDS the day (st = -1 → entry gate blocked).
+# A LOSS does NOT end the day immediately — up to MAX_SL_PER_DAY (2) stop-losses are allowed, so
+# after the FIRST SL the strategy looks for a SECOND trade; only the 2nd SL halts the session.
+# The entry gate uses `slCount != MAX_SL_PER_DAY`. Net rule:
+#   1st trade TARGET  -> day ends (no 2nd trade).
+#   1st trade SL      -> allow a 2nd trade.
+#   2nd trade SL      -> slCount hits MAX_SL_PER_DAY (2) -> day ends.
+#   2nd trade TARGET  -> day ends (st = -1).
+# (Smart exits are separate: they re-arm via smartExitCount, do not touch slCount.)
+MAX_SL_PER_DAY = 2
 # Trailing SL (move SL to breakeven once TRAIL_TRIGGER_TARGET_FRACTION of target is covered) is
 # DISABLED for BOTH directions: trailing kept exiting trades at breakeven on a normal pullback
 # instead of letting them reach target. Every trade now keeps its ORIGINAL SL for the whole trade.
@@ -4364,7 +4369,7 @@ while x == 1:
                   "| isCE_DomRes_once=", isCE_DominantAtRes_once, " fresh_CE=", _last_fresh_ce)
 
             # === BULL ENTRY ===
-            if bull_direction_ok and _dominance_ok_bull and slCount != 1 and dt1.hour <= 15 and SUPP_RES != "NOTRADEZONE" and st == 0 and choi_filter_bull and anchorLTP > SUPP_RES and IS_CONSECUTIVELY_2TIMES_PCR_INCREASED2:
+            if bull_direction_ok and _dominance_ok_bull and slCount != MAX_SL_PER_DAY and dt1.hour <= 15 and SUPP_RES != "NOTRADEZONE" and st == 0 and choi_filter_bull and anchorLTP > SUPP_RES and IS_CONSECUTIVELY_2TIMES_PCR_INCREASED2:
                 print("In Bull trade, slCount = ", slCount, " (mode=", _entry_mode, ")")
 
                 # LOGIC3 = observation only (log signal, no real trade). LOGIC1/LOGIC2 trade live.
@@ -4524,7 +4529,7 @@ while x == 1:
                 avgOiPcrList2 = []; avgOiPcr9List2 = []
 
             # === BEAR ENTRY ===
-            elif bear_direction_ok and _dominance_ok_bear and slCount != 1 and dt1.hour <= 15 and SUPP_RES != "NOTRADEZONE" and st == 0 and choi_filter_bear and anchorLTP < SUPP_RES and IS_CONSECUTIVELY_2TIMES_PCR_DECREASED2:
+            elif bear_direction_ok and _dominance_ok_bear and slCount != MAX_SL_PER_DAY and dt1.hour <= 15 and SUPP_RES != "NOTRADEZONE" and st == 0 and choi_filter_bear and anchorLTP < SUPP_RES and IS_CONSECUTIVELY_2TIMES_PCR_DECREASED2:
                 print("In Bear trade, slCount= ", slCount, " (mode=", _entry_mode, ")")
 
                 # LOGIC3 = observation only (log signal, no real trade). LOGIC1/LOGIC2 trade live.
