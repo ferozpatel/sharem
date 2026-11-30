@@ -928,6 +928,50 @@ print(f"BNFut (Sensex futures auto) = {BNFut}")
 indiaVix = "NSE:INDIAVIX-INDEX"
 
 # ============================================================
+# EXPECTED DAY RANGE (VIX-implied) — LOG-ONLY diagnostic
+# ============================================================
+# Standard 1-sigma expected daily move:
+#     range = Spot x (VIX / 100) / sqrt(252) = Spot x VIX / 1587
+# Validated on 474 real days (Jan2025-Nov2026, NSE/BSE EOD): median realized high-low
+# divided by this = 1.00, and ~96% of days stayed within 2x (2-sigma). Same formula works
+# for both Nifty and Sensex (plug each index's own spot; India VIX used for both).
+# Snapshotted ONCE per day at ~09:20 (after the opening auction / first-tick noise settles).
+# This does NOT drive any trade decision yet — pure logging to confirm it tracks live reality
+# before anything is built on top of it.
+EXPECTED_RANGE_LOG_ENABLED = True
+EXPECTED_RANGE_TIME = "09:20"          # HH:MM (IST) — snapshot VIX + spot at/after this time
+VIX_RANGE_DIVISOR = 1587.0             # 100 * sqrt(252)
+niftyIndexSym = "NSE:NIFTY50-INDEX"    # helper.getIndexSpot("NIFTY") maps to this
+_expected_range_logged = False         # one-shot guard (reset never — restart = new process)
+
+
+def log_expected_range(iv_params, fyers_client):
+    """LOG-ONLY: print the VIX-implied expected high-low range (1-sigma and 2-sigma) for
+    both Nifty and Sensex. range = Spot x VIX / 1587. Reuses VIX + Sensex spot already in
+    iv_params (falls back to a live fetch); fetches Nifty spot separately. Never raises — a
+    data hiccup must never block the main loop."""
+    try:
+        vix = iv_params.get("vix") if iv_params else None
+        sensex_spot = iv_params.get("bn_price") if iv_params else None
+        if vix is None or sensex_spot is None:
+            vix = helper.manualLTP(indiaVix, fyers_client)
+            sensex_spot = helper.manualLTP(helper.getIndexSpot("SENSEX"), fyers_client)
+        try:
+            nifty_spot = helper.manualLTP(niftyIndexSym, fyers_client)
+        except Exception:
+            nifty_spot = None
+        sx_1s = round(sensex_spot * vix / VIX_RANGE_DIVISOR) if sensex_spot else None
+        nf_1s = round(nifty_spot * vix / VIX_RANGE_DIVISOR) if nifty_spot else None
+        print(f"EXPECTED_RANGE: time={datetime.now().strftime('%H:%M:%S')} VIX={vix}"
+              f" | SENSEX spot={round(sensex_spot, 1) if sensex_spot else None}"
+              f" 1sig={sx_1s} 2sig={sx_1s * 2 if sx_1s is not None else None}"
+              f" | NIFTY spot={round(nifty_spot, 1) if nifty_spot else None}"
+              f" 1sig={nf_1s} 2sig={nf_1s * 2 if nf_1s is not None else None}")
+    except Exception as e:
+        print("EXPECTED_RANGE_FAILED (non-fatal):", e)
+
+
+# ============================================================
 # SPREAD TYPE SELECTION: CREDIT vs DEBIT (Sensex weekly variant)
 # Based on 2 parameters: Premium-to-Move Ratio + IV Rank
 # DTE removed (always ≤7 for weekly = constant, no signal)
@@ -3525,6 +3569,12 @@ while x == 1:
             # Refresh IV regime parameters every 3-min candle
             iv_params = getIVRegime(fyers)
             print("IV Params refreshed:", iv_params)
+
+            # === EXPECTED DAY RANGE (VIX-implied, LOG-ONLY, once at ~09:20) ===
+            if EXPECTED_RANGE_LOG_ENABLED and not _expected_range_logged:
+                if datetime.now().strftime("%H:%M") >= EXPECTED_RANGE_TIME:
+                    log_expected_range(iv_params, fyers)
+                    _expected_range_logged = True
 
             # === SPREAD TYPE DECISION — moved to entry time (see bull/bear entry blocks) ===
             # IV Rank fetched once per day for efficiency (doesn't change intraday)
