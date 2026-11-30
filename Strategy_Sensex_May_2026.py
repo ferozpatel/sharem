@@ -429,32 +429,24 @@ SMART_EXIT_MAX_PER_DAY = 2   # day ends after this many smart exits; below it, r
 # This is a 2nd, faster smart-exit path alongside the gaps-shrinking SMART_TARGET_EXIT.
 SMART_EXIT_ON_REVERSAL = True
 
-# SMART-EXIT PCR CONFIRMATION (fixes the 2026-11-27 loophole).
-# The gaps-shrinking smart exit requires the OPPOSITE PCR trend (bear -> isPcrInc, bull ->
-# isPcrDecr). The positional isPcrInc/isPcrDecr flag can flip True off a SINGLE freshly-formed
-# 3-value window that was stitched together when the oldest value aged out of a previously
-# NON-monotonic window — 11-27 11:12 [2.27, 2.25, 2.29] (not monotonic) dropped 2.27 ->
-# 11:15 [2.25, 2.29, 2.34] read as "rising" on just one genuinely new step, and the bear trade
-# smart-exited even though the real trend was a dip-and-recover, not a clean rise.
-# To demand a GENUINE consecutive run, the smart exit checks the RAW PCR series directly and
-# requires N strictly-monotonic values in a row (series reset on an ATM-strike shift).
-#   N = 4  ==  two overlapping rising/falling 3-windows  ==  "winstreak of 2" (one extra
-#            confirming cycle beyond the first stitched window).
-#   N = 3  ==  a single clean 3-window. Raise N for stricter confirmation.
+# SMART-EXIT PCR WINSTREAK CONFIRMATION (fixes the 2026-11-27 loophole).
+# The gaps-shrinking smart exit requires the OPPOSITE PCR trend (bear -> rising, bull -> falling).
+# The old flag flipped True off a SINGLE freshly-formed 3-value window that was stitched together
+# when the oldest value aged out of a previously NON-monotonic window — 11-27 11:12
+# [2.27, 2.25, 2.29] (not monotonic) dropped 2.27 -> 11:15 [2.25, 2.29, 2.34] read as "rising" on
+# just one genuinely new step, and the bear trade smart-exited on a dip-and-recover, not a reversal.
+#
+# Fix: a WINSTREAK counter (same idea as the pcr17-invariant WINSTREAK). Each 3-min cycle the
+# rolling 3-value window slides one step (oldest drops out). Count how many cycles IN A ROW that
+# window stays monotonic:
+#     cycle 1 window [1,2,3] rising            -> winstreak 1
+#     cycle 2 (strike NOT shifted) [2,3,4] rising -> winstreak 2   <- trusted here
+# The streak resets to 0 the moment a window is NOT monotonic or the ATM strike shifts.
+# SMART_EXIT_PCR_MIN_WINSTREAK = required streak before the smart exit trusts the trend:
+#   2 = one extra confirming cycle beyond the first window (what 11-27 needed).
+#   1 = old single-window behavior. Higher = stricter.
 # Applies ONLY to the smart exit — the entry gates still read the original isPcrInc/isPcrDecr.
-SMART_EXIT_PCR_CONSEC_VALUES = 4
-
-
-def _pcr_consecutive(series, n, rising):
-    """True if the last n values of `series` are strictly monotonic (all rising / all falling).
-    Lets the smart target exit confirm a genuine consecutive PCR trend instead of a single
-    stitched 3-window. Returns False if fewer than n values are available."""
-    if series is None or len(series) < n:
-        return False
-    tail = series[-n:]
-    if rising:
-        return all(tail[i] < tail[i + 1] for i in range(len(tail) - 1))
-    return all(tail[i] > tail[i + 1] for i in range(len(tail) - 1))
+SMART_EXIT_PCR_MIN_WINSTREAK = 2
 
 
 # MAX_LOTS is now just a sanity backstop — the real capital constraint is the live
@@ -3484,6 +3476,8 @@ avgOiPcrList2 = []; avgOiPcr9List2 = []
 # smart target exit to require SMART_EXIT_PCR_CONSEC_VALUES genuinely consecutive monotonic values
 # (not a stitched window). Reset to the latest value on a strike shift; cleared on a smart exit.
 _pcr_raw_series = []
+_pcr_inc_winstreak = 0   # consecutive 3-min cycles the rolling 3-window ROSE  (smart-exit confirm)
+_pcr_dec_winstreak = 0   # consecutive 3-min cycles the rolling 3-window FELL
 isBullTrade = False
 isBearTrade = False
 hedgeOrderId = ''
@@ -3783,14 +3777,30 @@ while x == 1:
                     atmStrikeNotShiftedCount = 1
                     avgOiPcrList2 = avgOiPcrList2[-1:]; avgOiPcr9List2 = avgOiPcr9List2[-1:]
                     # Strike moved -> the PCR trend continuity breaks; keep only the latest value
-                    # so the smart-exit consecutive check must rebuild from scratch.
+                    # and zero the winstreak so the smart-exit check must rebuild from scratch.
                     _pcr_raw_series = _pcr_raw_series[-1:]
+                    _pcr_inc_winstreak = 0; _pcr_dec_winstreak = 0
             else:
                 mapStrike[ATM_STRIKE] = ATM_STRIKE
             print("IS_ATM_STRIKE_SHIFT =", IS_ATM_STRIKE_SHIFT, " mapStrike =", mapStrike)
             print("avgOiPcrList2 =", avgOiPcrList2, "atmStrikeNotShiftedCount=", atmStrikeNotShiftedCount)
             print("avgOiPcr9List2 =", avgOiPcr9List2, "atmStrikeNotShiftedCount=", atmStrikeNotShiftedCount)
             print(IS_ATM_STRIKE_SHIFT, " ", atmStrikeNotShiftedCount, " ", len(avgOiPcrList2))
+
+            # === SMART-EXIT PCR WINSTREAK ===
+            # Slide the rolling 3-value window one step this cycle (oldest drops out) and count
+            # how many cycles IN A ROW it stays monotonic. Reset above on a strike shift. Used
+            # ONLY by the smart target exit (SMART_EXIT_PCR_MIN_WINSTREAK), not the entry gates.
+            if len(_pcr_raw_series) >= 3:
+                _ws = _pcr_raw_series[-3:]
+                if _ws[0] < _ws[1] < _ws[2]:
+                    _pcr_inc_winstreak += 1; _pcr_dec_winstreak = 0
+                elif _ws[0] > _ws[1] > _ws[2]:
+                    _pcr_dec_winstreak += 1; _pcr_inc_winstreak = 0
+                else:
+                    _pcr_inc_winstreak = 0; _pcr_dec_winstreak = 0
+            print(f"PCR_WINSTREAK: inc={_pcr_inc_winstreak} dec={_pcr_dec_winstreak}"
+                  f" (series tail {_pcr_raw_series[-4:]})")
 
             # ===== VOLUME-PRESSURE (change-in-volume PCR) — LOG ONLY =====
             # Computed HERE (dfochain + ATM_STRIKE in scope) but PRINTED in the signal-check
@@ -4384,6 +4394,7 @@ while x == 1:
                     atmStrikeNotShiftedCount = 1
                     avgOiPcrList2 = []; avgOiPcr9List2 = []
                     _pcr_raw_series = []
+                    _pcr_inc_winstreak = 0; _pcr_dec_winstreak = 0
                     _smart_exit_prev_choi_pct = None
                     _smart_exit_prev_oi_pct = None
                     continue
@@ -4411,20 +4422,19 @@ while x == 1:
                         _se_oi_den = max(_se_ce_oi, _se_pe_oi) or 1
                         _se_choi_pct = round(abs(_se_ce_choi - _se_pe_choi) / _se_choi_den * 100, 1)
                         _se_oi_pct = round(abs(_se_ce_oi - _se_pe_oi) / _se_oi_den * 100, 1)
-                        # Opposite PCR trend must be a GENUINE consecutive run on the raw series
-                        # (N strictly-monotonic values), not a single stitched window — see the
-                        # SMART_EXIT_PCR_CONSEC_VALUES loophole note. bull trade -> falling; bear -> rising.
-                        _se_opp_pcr = (_pcr_consecutive(_pcr_raw_series, SMART_EXIT_PCR_CONSEC_VALUES, rising=False)
-                                       if st == 1 else
-                                       _pcr_consecutive(_pcr_raw_series, SMART_EXIT_PCR_CONSEC_VALUES, rising=True))
+                        # Opposite PCR trend must hold for SMART_EXIT_PCR_MIN_WINSTREAK consecutive
+                        # cycles (winstreak), not a single stitched window — see loophole note.
+                        # bull trade -> opposite is PCR FALLING; bear trade -> opposite is RISING.
+                        _se_opp_pcr = (_pcr_dec_winstreak >= SMART_EXIT_PCR_MIN_WINSTREAK if st == 1
+                                       else _pcr_inc_winstreak >= SMART_EXIT_PCR_MIN_WINSTREAK)
                         _se_ready = (_smart_exit_prev_choi_pct is not None
                                      and _smart_exit_prev_oi_pct is not None)
                         print(f"SMART_EXIT_WATCH: entry_SR={int(_smart_exit_entry_sr)} "
                               f"choi_gap%={_se_choi_pct} (prev={_smart_exit_prev_choi_pct}) "
                               f"oi_gap%={_se_oi_pct} (prev={_smart_exit_prev_oi_pct}) "
                               f"opp_pcr({'Dec' if st == 1 else 'Inc'})={_se_opp_pcr} "
-                              f"[need {SMART_EXIT_PCR_CONSEC_VALUES} consec of "
-                              f"{_pcr_raw_series[-SMART_EXIT_PCR_CONSEC_VALUES:]}]")
+                              f"[need winstreak>={SMART_EXIT_PCR_MIN_WINSTREAK}, "
+                              f"inc={_pcr_inc_winstreak} dec={_pcr_dec_winstreak}]")
                         if (_se_ready and _se_opp_pcr
                                 and _se_choi_pct < _smart_exit_prev_choi_pct
                                 and _se_oi_pct < _smart_exit_prev_oi_pct):
@@ -4452,6 +4462,7 @@ while x == 1:
                             atmStrikeNotShiftedCount = 1
                             avgOiPcrList2 = []; avgOiPcr9List2 = []
                             _pcr_raw_series = []
+                            _pcr_inc_winstreak = 0; _pcr_dec_winstreak = 0
                             _smart_exit_prev_choi_pct = None
                             _smart_exit_prev_oi_pct = None
                             continue
