@@ -442,9 +442,13 @@ SMART_EXIT_ON_REVERSAL = True
 #     cycle 1 window [1,2,3] rising            -> winstreak 1
 #     cycle 2 (strike NOT shifted) [2,3,4] rising -> winstreak 2   <- trusted here
 # The streak resets to 0 the moment a window is NOT monotonic or the ATM strike shifts.
-# SMART_EXIT_PCR_MIN_WINSTREAK = required streak before the smart exit trusts the trend:
+# SMART_EXIT_PCR_MIN_WINSTREAK = required streak before the smart exit trusts a STITCHED trend:
 #   2 = one extra confirming cycle beyond the first window (what 11-27 needed).
 #   1 = old single-window behavior. Higher = stricter.
+# FRESH-START EXCEPTION: if the PCR series was just reset (ATM strike shift / re-arm) and then the
+# ENTIRE fresh run of >=3 values is strictly monotonic, there is NO aged-out value faking the move,
+# so a winstreak of 1 is already trusted (valid smart exit + shrink check). The winstreak>=2 guard
+# therefore only bites on a STITCHED window (no reset, an older value dropped out — the 11-27 case).
 # Applies ONLY to the smart exit — the entry gates still read the original isPcrInc/isPcrDecr.
 SMART_EXIT_PCR_MIN_WINSTREAK = 2
 
@@ -3478,6 +3482,8 @@ avgOiPcrList2 = []; avgOiPcr9List2 = []
 _pcr_raw_series = []
 _pcr_inc_winstreak = 0   # consecutive 3-min cycles the rolling 3-window ROSE  (smart-exit confirm)
 _pcr_dec_winstreak = 0   # consecutive 3-min cycles the rolling 3-window FELL
+_pcr_fresh_rise = False  # entire fresh (post-reset) series >=3 is strictly rising -> clean, winstreak 1 OK
+_pcr_fresh_fall = False  # entire fresh (post-reset) series >=3 is strictly falling
 isBullTrade = False
 isBearTrade = False
 hedgeOrderId = ''
@@ -3776,9 +3782,10 @@ while x == 1:
                     IS_ATM_STRIKE_SHIFT = True
                     atmStrikeNotShiftedCount = 1
                     avgOiPcrList2 = avgOiPcrList2[-1:]; avgOiPcr9List2 = avgOiPcr9List2[-1:]
-                    # Strike moved -> the PCR trend continuity breaks; keep only the latest value
-                    # and zero the winstreak so the smart-exit check must rebuild from scratch.
-                    _pcr_raw_series = _pcr_raw_series[-1:]
+                    # Strike moved -> the PCR trend continuity breaks. Clear the series (a FRESH
+                    # start) and zero the winstreak so the smart-exit check rebuilds from scratch;
+                    # a clean 3-value rise from here is trusted immediately (fresh-start exception).
+                    _pcr_raw_series = []
                     _pcr_inc_winstreak = 0; _pcr_dec_winstreak = 0
             else:
                 mapStrike[ATM_STRIKE] = ATM_STRIKE
@@ -3799,8 +3806,17 @@ while x == 1:
                     _pcr_dec_winstreak += 1; _pcr_inc_winstreak = 0
                 else:
                     _pcr_inc_winstreak = 0; _pcr_dec_winstreak = 0
+            # FRESH-START: entire post-reset series (>=3) strictly monotonic -> no aged-out value
+            # faking the move, so a winstreak of 1 is trustworthy on its own.
+            _pcr_fresh_rise = (len(_pcr_raw_series) >= 3 and
+                               all(_pcr_raw_series[i] < _pcr_raw_series[i + 1]
+                                   for i in range(len(_pcr_raw_series) - 1)))
+            _pcr_fresh_fall = (len(_pcr_raw_series) >= 3 and
+                               all(_pcr_raw_series[i] > _pcr_raw_series[i + 1]
+                                   for i in range(len(_pcr_raw_series) - 1)))
             print(f"PCR_WINSTREAK: inc={_pcr_inc_winstreak} dec={_pcr_dec_winstreak}"
-                  f" (series tail {_pcr_raw_series[-4:]})")
+                  f" fresh_rise={_pcr_fresh_rise} fresh_fall={_pcr_fresh_fall}"
+                  f" (series {_pcr_raw_series[-6:]})")
 
             # ===== VOLUME-PRESSURE (change-in-volume PCR) — LOG ONLY =====
             # Computed HERE (dfochain + ATM_STRIKE in scope) but PRINTED in the signal-check
@@ -4422,19 +4438,24 @@ while x == 1:
                         _se_oi_den = max(_se_ce_oi, _se_pe_oi) or 1
                         _se_choi_pct = round(abs(_se_ce_choi - _se_pe_choi) / _se_choi_den * 100, 1)
                         _se_oi_pct = round(abs(_se_ce_oi - _se_pe_oi) / _se_oi_den * 100, 1)
-                        # Opposite PCR trend must hold for SMART_EXIT_PCR_MIN_WINSTREAK consecutive
-                        # cycles (winstreak), not a single stitched window — see loophole note.
-                        # bull trade -> opposite is PCR FALLING; bear trade -> opposite is RISING.
-                        _se_opp_pcr = (_pcr_dec_winstreak >= SMART_EXIT_PCR_MIN_WINSTREAK if st == 1
-                                       else _pcr_inc_winstreak >= SMART_EXIT_PCR_MIN_WINSTREAK)
+                        # Opposite PCR trend valid when it holds for SMART_EXIT_PCR_MIN_WINSTREAK
+                        # consecutive cycles (stitched case) OR the fresh post-reset run is cleanly
+                        # monotonic (fresh-start exception). bull -> FALLING; bear -> RISING.
+                        if st == 1:
+                            _se_opp_pcr = (_pcr_dec_winstreak >= SMART_EXIT_PCR_MIN_WINSTREAK
+                                           or _pcr_fresh_fall)
+                        else:
+                            _se_opp_pcr = (_pcr_inc_winstreak >= SMART_EXIT_PCR_MIN_WINSTREAK
+                                           or _pcr_fresh_rise)
                         _se_ready = (_smart_exit_prev_choi_pct is not None
                                      and _smart_exit_prev_oi_pct is not None)
                         print(f"SMART_EXIT_WATCH: entry_SR={int(_smart_exit_entry_sr)} "
                               f"choi_gap%={_se_choi_pct} (prev={_smart_exit_prev_choi_pct}) "
                               f"oi_gap%={_se_oi_pct} (prev={_smart_exit_prev_oi_pct}) "
                               f"opp_pcr({'Dec' if st == 1 else 'Inc'})={_se_opp_pcr} "
-                              f"[need winstreak>={SMART_EXIT_PCR_MIN_WINSTREAK}, "
-                              f"inc={_pcr_inc_winstreak} dec={_pcr_dec_winstreak}]")
+                              f"[need winstreak>={SMART_EXIT_PCR_MIN_WINSTREAK} OR fresh; "
+                              f"inc={_pcr_inc_winstreak} dec={_pcr_dec_winstreak} "
+                              f"fresh_rise={_pcr_fresh_rise} fresh_fall={_pcr_fresh_fall}]")
                         if (_se_ready and _se_opp_pcr
                                 and _se_choi_pct < _smart_exit_prev_choi_pct
                                 and _se_oi_pct < _smart_exit_prev_oi_pct):
