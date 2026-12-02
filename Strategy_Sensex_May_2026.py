@@ -1012,6 +1012,8 @@ def log_expected_range(iv_params, fyers_client):
 # LOG-ONLY: does NOT place or change any order — the normal ATM trade still runs. Phase 2 wires
 # this into real orders (hedge by delta with NO 500-snap, full sizing, Rs5/SL/reversal exit).
 EXPIRY_OTM_LOG_ENABLED = True
+EXPIRY_OTM_LIVE = True                 # LIVE: on expiry day, place the OTM-short instead of the
+                                       # normal ATM trade. Non-expiry days are unaffected.
 EXPIRY_OTM_TARGET_PREMIUM = 5.0        # exit when the sold premium decays to this (Rs)
 EXPIRY_SIZING_SL_MULT = 2.0            # LOTS sized off OTM median x this (same base as normal trades)
 EXPIRY_MAXSL_MULT = 6.0                # HARD whole-day max-SL = OTM median x this (wider than sizing)
@@ -1085,6 +1087,112 @@ def log_expiry_otm_plan(direction, iv_params, fyers_client):
               f" | HEDGE=by-delta-no-snap + hedge-offset lots (phase2)")
     except Exception as e:
         print("EXPIRY_OTM_PLAN_FAILED (non-fatal):", e)
+
+
+def _find_hedge_by_delta_nosnap(main_strike, option_type, target_delta, fyers_client, strikecount=30):
+    """Find the OTM strike whose |delta| is nearest target_delta — NO 500-snap (per expiry spec).
+    Returns (strike:int, delta) or (None, None). Never raises."""
+    try:
+        resp = helper.getOptionChainWithGreeks(strikecount, "BSE:SENSEX-INDEX", fyers_client)
+        if not resp or resp.get("code") != 200:
+            return None, None
+        chain = resp.get("data", {}).get("optionsChain", [])
+        cands = []
+        for opt in chain:
+            if opt.get("option_type") != option_type:
+                continue
+            g = opt.get("greeks")
+            if not g or g.get("delta") is None:
+                continue
+            sp = int(round(float(opt.get("strike_price"))))
+            if option_type == "PE" and sp >= main_strike:
+                continue
+            if option_type == "CE" and sp <= main_strike:
+                continue
+            cands.append((sp, g.get("delta")))
+        if not cands:
+            return None, None
+        best = min(cands, key=lambda x: abs(abs(x[1]) - target_delta))
+        return best[0], best[1]
+    except Exception as e:
+        print("EXPIRY_HEDGE_NOSNAP_FAILED:", e)
+        return None, None
+
+
+def takeEntryExpiryOTM(direction, intExpiry, fyers, papertrading):
+    """LIVE 0DTE expiry OTM-short entry (option A). Self-contained — does NOT touch
+    takeEntryCredit. Sells the ATM+/-range OTM strike, buys a delta-matched hedge (NO 500-snap),
+    sizes lots off median x EXPIRY_SIZING_SL_MULT, sets a hard SL at median x EXPIRY_MAXSL_MULT and
+    a decay target of EXPIRY_OTM_TARGET_PREMIUM. Sets module globals used by the monitoring loop.
+    Returns (ok, sl, target, entryPremium, median5). Never raises -> (False, ...) + entry_ok False."""
+    global tradeATMOption, tradeHedgeOption, qty, entry_ok, hedgeEntryPremium
+    global assumedOffsetRatio, tradeOptRange, spread_decision
+    entry_ok = True
+    try:
+        vix = iv_params.get("vix") if iv_params else None
+        spot = helper.manualLTP(helper.getIndexSpot(stock), fyers)
+        if not vix or not spot:
+            print("EXPIRY_OTM_ENTRY_ABORT: vix/spot unavailable")
+            entry_ok = False; return False, None, None, None, None
+        rng = spot * vix / VIX_RANGE_DIVISOR
+        atm_strike = int(round(spot / 100.0) * 100)
+        if direction == "BEAR":
+            cepe = "CE"; otm_strike = int(round((spot + rng) / 100.0) * 100)
+        else:
+            cepe = "PE"; otm_strike = int(round((spot - rng) / 100.0) * 100)
+        main_sym = getOptionFormatSensex(intExpiry, otm_strike, cepe)
+        atm_sym = getOptionFormatSensex(intExpiry, atm_strike, cepe)
+        otm_delta, atm_delta = get_leg_deltas(main_sym, atm_sym, fyers)
+        if not otm_delta or not atm_delta:
+            print("EXPIRY_OTM_ENTRY_ABORT: deltas unavailable (otm=%s atm=%s)" % (otm_delta, atm_delta))
+            entry_ok = False; return False, None, None, None, None
+        hedge_strike, hedge_delta = _find_hedge_by_delta_nosnap(
+            otm_strike, cepe, abs(otm_delta) / 2.0, fyers)
+        if not hedge_strike:
+            print("EXPIRY_OTM_ENTRY_ABORT: hedge (delta, no-snap) not found")
+            entry_ok = False; return False, None, None, None, None
+        hedge_sym = getOptionFormatSensex(intExpiry, hedge_strike, cepe)
+        entryPrice = helper.manualLTP(main_sym, fyers)
+        hedge_price = helper.manualLTP(hedge_sym, fyers)
+        median5 = get_option_candle_range(main_sym, fyers)
+        tradeOptRange = median5
+        if not median5 or median5 <= 0:
+            print("EXPIRY_OTM_ENTRY_ABORT: median unavailable")
+            entry_ok = False; return False, None, None, None, None
+        hedge_range = get_option_candle_range(hedge_sym, fyers)
+        size_sl = round(median5 * EXPIRY_SIZING_SL_MULT)
+        qty, assumedOffsetRatio = calc_lots_by_risk(
+            size_sl, main_premium=entryPrice, hedge_premium=hedge_price,
+            main_range=median5, hedge_range=hedge_range,
+            main_delta=otm_delta, hedge_delta=hedge_delta)
+        maxsl_pts = round(median5 * EXPIRY_MAXSL_MULT)
+        sl = round(entryPrice + maxsl_pts)            # credit: loss when premium RISES
+        target = EXPIRY_OTM_TARGET_PREMIUM            # profit: premium decays to Rs 5
+        spread_decision = {"type": "CREDIT", "reason": "EXPIRY_OTM"}
+        print(f"EXPIRY_OTM_ENTRY: dir={direction} spot={round(spot, 1)} VIX={vix} range={round(rng, 0)}"
+              f" | main={otm_strike}{cepe}@{entryPrice}(d={otm_delta}) hedge={hedge_strike}{cepe}@{hedge_price}(d={hedge_delta})"
+              f" | median5={median5} size_sl(medx{EXPIRY_SIZING_SL_MULT})={size_sl} maxSL(medx{EXPIRY_MAXSL_MULT})={maxsl_pts}"
+              f" SL={sl} target={target} qty={qty} ({qty // LOT_SIZE} lots)")
+        qty = apply_margin_cap(qty, main_sym, -1, hedge_sym, 1, fyers)
+        # Buy the hedge FIRST (margin), then sell the main leg.
+        hoid = helper.placeTargetOrder(hedge_sym, "BUY", qty, "MARKET", hedge_price, 0, 0, fyers, papertrading)
+        tradeHedgeOption = hedge_sym
+        if not _order_ok(hoid):
+            print("EXPIRY_OTM_ENTRY_ABORT: hedge BUY failed resp=", hoid)
+            entry_ok = False; return False, None, None, None, None
+        time.sleep(0.5)
+        moid = helper.placeTargetOrder(main_sym, "SELL", qty, "MARKET", entryPrice, sl, target, fyers, papertrading)
+        tradeATMOption = main_sym
+        if not _order_ok(moid):
+            print("EXPIRY_OTM_ENTRY_ABORT: main SELL failed — squaring orphan hedge. resp=", moid)
+            helper.placeOrder(hedge_sym, "SELL", qty, "MARKET", 0, "regular", fyers, papertrading)
+            entry_ok = False; return False, None, None, None, None
+        hedgeEntryPremium = hedge_price
+        return True, sl, target, entryPrice, median5
+    except Exception as e:
+        print("EXPIRY_OTM_ENTRY_FAILED:", e)
+        entry_ok = False
+        return False, None, None, None, None
 
 
 # ============================================================
@@ -3584,6 +3692,8 @@ tradeATMOption = ''
 tradeOptRange = None  # option candle-range median computed ONCE on the final traded strike,
                        # reused for both qty sizing and post-entry SL/Target so both use the
                        # exact same snapshot (fixes qty/SL mismatch from separate live calls).
+isExpiryOtmTrade = False  # True while a 0DTE expiry OTM-short is open -> monitoring disables the
+                          # ladder + gaps-smart-exit and ends the day on a real SL (1 trade).
 entry_ok = True  # set False by takeEntryCredit/Debit if a leg is rejected (orphaned leg is
                   # squared off); caller checks it to reset state and skip monitoring.
 entryPremium = 0  # track entry premium for trailing SL
@@ -4515,6 +4625,7 @@ while x == 1:
             # ONLY ACTIVE UNTIL THE FIRST TRAILING SL LOCKS IN (not ladderActive): once a ladder
             # rung is hit and SL is trailing in profit, exits are handed over to the ladder points.
             if (SMART_TARGET_EXIT_ENABLED and (st == 1 or st == 2) and not ladderActive
+                    and not isExpiryOtmTrade
                     and _smart_exit_entry_sr is not None and _smart_exit_entry_sr != "NOTRADEZONE"):
                 try:
                     _se_ce_sym = getOptionFormatSensex(intExpiry, int(_smart_exit_entry_sr), "CE")
@@ -4593,9 +4704,36 @@ while x == 1:
             if bull_direction_ok and _dominance_ok_bull and slCount != MAX_SL_PER_DAY and dt1.hour <= 15 and SUPP_RES != "NOTRADEZONE" and st == 0 and choi_filter_bull and anchorLTP > SUPP_RES and IS_CONSECUTIVELY_2TIMES_PCR_INCREASED2:
                 print("In Bull trade, slCount = ", slCount, " (mode=", _entry_mode, ")")
 
-                # EXPIRY-OTM (0DTE) log-only plan — logs what an OTM-short would look like; the
-                # normal ATM trade below still runs (phase 1).
+                # EXPIRY-OTM (0DTE) plan line (always logged for the record).
                 log_expiry_otm_plan("BULL", iv_params, fyers)
+
+                # === EXPIRY 0DTE OTM-SHORT (LIVE) — replaces the normal ATM trade on expiry day.
+                # LOGIC3 stays observe-only (handled just below), so it is excluded here.
+                if (EXPIRY_OTM_LIVE and not OBSERVATION_MODE and _is_sensex_expiry_today()
+                        and _entry_mode != "LOGIC3_CHOI_15PCT"):
+                    _ok, sl, target, entryPremium, _em5 = takeEntryExpiryOTM(
+                        "BULL", getSensexWeeklyExpiry(), fyers, papertrading)
+                    if not _ok:
+                        print("EXPIRY_OTM: bull entry failed — no position, resetting state")
+                        st = 0
+                    else:
+                        st = 1
+                        isBullTrade = True
+                        isExpiryOtmTrade = True
+                        slTrailed = False; pyramided = False
+                        ltpSlConfirm = 0; ltpTgtConfirm = 0; netSlConfirm = 0
+                        ladderIdx = 0; ladderActive = False; ladderMedian = 0  # ladder OFF on expiry
+                        _smart_exit_entry_sr = SUPP_RES
+                        _smart_exit_prev_choi_pct = None; _smart_exit_prev_oi_pct = None
+                        trailTriggerPts = 0
+                        print("EXPIRY_OTM armed (BULL): SL=", sl, " target=", target,
+                              " entryPrem=", entryPremium, " qty=", qty)
+                    IS_CONSECUTIVELY_2TIMES_PCR_INCREASED2 = False
+                    IS_CONSECUTIVELY_2TIMES_PCR_DECREASED2 = False
+                    mapStrike.clear(); IS_ATM_STRIKE_SHIFT = False; atmStrikeNotShiftedCount = 1
+                    avgOiPcrList2 = []; avgOiPcr9List2 = []
+                    _pcr_raw_series = []; _pcr_inc_winstreak = 0; _pcr_dec_winstreak = 0
+                    continue
 
                 # LOGIC3 = observation only (log signal, no real trade). LOGIC1/LOGIC2 trade live.
                 if _entry_mode == "LOGIC3_CHOI_15PCT":
@@ -4641,6 +4779,7 @@ while x == 1:
                 print("SPREAD_DECISION_AT_ENTRY:", spread_decision)
 
                 isBullTrade = True
+                isExpiryOtmTrade = False   # normal ATM trade (non-expiry path)
                 if not OBSERVATION_MODE:
                     st = 1
                 # CREDIT places the main leg at the SPOT ATM; DEBIT at the synthetic-futures ATM.
@@ -4757,9 +4896,36 @@ while x == 1:
             elif bear_direction_ok and _dominance_ok_bear and slCount != MAX_SL_PER_DAY and dt1.hour <= 15 and SUPP_RES != "NOTRADEZONE" and st == 0 and choi_filter_bear and anchorLTP < SUPP_RES and IS_CONSECUTIVELY_2TIMES_PCR_DECREASED2:
                 print("In Bear trade, slCount= ", slCount, " (mode=", _entry_mode, ")")
 
-                # EXPIRY-OTM (0DTE) log-only plan — logs what an OTM-short would look like; the
-                # normal ATM trade below still runs (phase 1).
+                # EXPIRY-OTM (0DTE) plan line (always logged for the record).
                 log_expiry_otm_plan("BEAR", iv_params, fyers)
+
+                # === EXPIRY 0DTE OTM-SHORT (LIVE) — replaces the normal ATM trade on expiry day.
+                # LOGIC3 stays observe-only (handled just below), so it is excluded here.
+                if (EXPIRY_OTM_LIVE and not OBSERVATION_MODE and _is_sensex_expiry_today()
+                        and _entry_mode != "LOGIC3_CHOI_15PCT"):
+                    _ok, sl, target, entryPremium, _em5 = takeEntryExpiryOTM(
+                        "BEAR", getSensexWeeklyExpiry(), fyers, papertrading)
+                    if not _ok:
+                        print("EXPIRY_OTM: bear entry failed — no position, resetting state")
+                        st = 0
+                    else:
+                        st = 2
+                        isBearTrade = True
+                        isExpiryOtmTrade = True
+                        slTrailed = False; pyramided = False
+                        ltpSlConfirm = 0; ltpTgtConfirm = 0; netSlConfirm = 0
+                        ladderIdx = 0; ladderActive = False; ladderMedian = 0  # ladder OFF on expiry
+                        _smart_exit_entry_sr = SUPP_RES
+                        _smart_exit_prev_choi_pct = None; _smart_exit_prev_oi_pct = None
+                        trailTriggerPts = 0
+                        print("EXPIRY_OTM armed (BEAR): SL=", sl, " target=", target,
+                              " entryPrem=", entryPremium, " qty=", qty)
+                    IS_CONSECUTIVELY_2TIMES_PCR_INCREASED2 = False
+                    IS_CONSECUTIVELY_2TIMES_PCR_DECREASED2 = False
+                    mapStrike.clear(); IS_ATM_STRIKE_SHIFT = False; atmStrikeNotShiftedCount = 1
+                    avgOiPcrList2 = []; avgOiPcr9List2 = []
+                    _pcr_raw_series = []; _pcr_inc_winstreak = 0; _pcr_dec_winstreak = 0
+                    continue
 
                 # LOGIC3 = observation only (log signal, no real trade). LOGIC1/LOGIC2 trade live.
                 if _entry_mode == "LOGIC3_CHOI_15PCT":
@@ -4805,6 +4971,7 @@ while x == 1:
                 print("SPREAD_DECISION_AT_ENTRY:", spread_decision)
 
                 isBearTrade = True
+                isExpiryOtmTrade = False   # normal ATM trade (non-expiry path)
                 if not OBSERVATION_MODE:
                     st = 2
                 # CREDIT places the main leg at the SPOT ATM; DEBIT at the synthetic-futures ATM.
@@ -5051,10 +5218,13 @@ while x == 1:
                                     print(f'LADDER_EXIT: trailed SL hit in PROFIT at {sl} '
                                           f'(highest rung idx={ladderIdx}) -> booked win. slCount =', slCount)
                                 elif not slTrailed:
-                                    # Untrailed SL = real loss; counts toward the 1-SL daily halt.
+                                    # Untrailed SL = real loss; counts toward the daily halt.
                                     st = 0
                                     slCount += 1
                                     print('slCount =', slCount)
+                                    if isExpiryOtmTrade:
+                                        st = -1  # expiry = 1 trade: a real SL ends the day
+                                        print('EXPIRY_OTM: real SL -> day ends (1 trade)')
                                 else:
                                     st = 0
                                     print('SL at breakeven (trailed) — scratch, not counted. slCount =', slCount)
