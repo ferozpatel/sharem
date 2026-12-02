@@ -1013,13 +1013,13 @@ def log_expected_range(iv_params, fyers_client):
 # this into real orders (hedge by delta with NO 500-snap, full sizing, Rs5/SL/reversal exit).
 EXPIRY_OTM_LOG_ENABLED = True
 EXPIRY_OTM_TARGET_PREMIUM = 5.0        # exit when the sold premium decays to this (Rs)
-EXPIRY_SL_DISTANCE_FRAC = 1.0          # hard max-SL = this fraction of (ATM_delta x dist-to-strike)
-EXPIRY_SIZING_SL_MULT = 6.0            # lot sizing uses OTM median x this (NOT the 400 hard stop)
-# DESIGN NOTE (option A): lots are sized off the OTM median x EXPIRY_SIZING_SL_MULT, but the actual
-# whole-day hard stop is the wider ATM_delta x distance-to-strike (~400 pts). So the rupee loss IF
-# that hard stop hits is SEVERAL TIMES FIXED_RISK_PER_TRADE (small frequent wins, rare large loss).
-# The per-trade R:R is unfavourable (~1:10); the edge is the high expiry-day win rate. The log
-# below prints the real rupee risk/reward and the breakeven win rate so this stays explicit.
+EXPIRY_SIZING_SL_MULT = 2.0            # LOTS sized off OTM median x this (same base as normal trades)
+EXPIRY_MAXSL_MULT = 6.0                # HARD whole-day max-SL = OTM median x this (wider than sizing)
+# DESIGN NOTE (option A): lots are sized off OTM median x EXPIRY_SIZING_SL_MULT (2), but the actual
+# whole-day hard stop is OTM median x EXPIRY_MAXSL_MULT (6) = 3x the sizing distance. So if that
+# hard stop hits, the rupee loss is ~3x FIXED_RISK_PER_TRADE (small frequent wins, rare ~3x loss).
+# The ATM_delta x distance-to-strike figure is still logged for reference (that's where spot would
+# have to reach the sold strike). The log prints the real rupee risk/reward + breakeven win rate.
 
 
 def _is_sensex_expiry_today():
@@ -1058,14 +1058,16 @@ def log_expiry_otm_plan(direction, iv_params, fyers_client):
             pass
         median5 = get_option_candle_range(otm_sym, fyers_client)
         dist = abs(otm_strike - spot)
-        # hard whole-day max SL (premium points): ATM_delta x distance-to-strike
-        maxsl_pts = round(abs(atm_delta) * dist * EXPIRY_SL_DISTANCE_FRAC, 1) if atm_delta else None
-        maxsl_price = round(otm_prem + maxsl_pts, 1) if (otm_prem is not None and maxsl_pts) else None
-        # LOT SIZING (option A): off OTM median x EXPIRY_SIZING_SL_MULT, NOT the 400 hard stop.
-        # Phase-1 is short-leg-only (no hedge offset yet); phase-2 hedge offset will raise lots.
+        # LOT SIZING: off OTM median x EXPIRY_SIZING_SL_MULT (2). Phase-1 short-leg-only (no hedge
+        # offset yet); phase-2 hedge offset will raise lots.
         size_sl = round(median5 * EXPIRY_SIZING_SL_MULT, 1) if median5 else None
         lots = int(FIXED_RISK_PER_TRADE / (size_sl * LOT_SIZE)) if (size_sl and size_sl > 0) else None
         qty = lots * LOT_SIZE if lots else None
+        # HARD whole-day max-SL = OTM median x EXPIRY_MAXSL_MULT (6)
+        maxsl_pts = round(median5 * EXPIRY_MAXSL_MULT, 1) if median5 else None
+        maxsl_price = round(otm_prem + maxsl_pts, 1) if (otm_prem is not None and maxsl_pts) else None
+        # reference only: premium rise if spot actually reached the sold strike (ATM_delta x dist)
+        delta_sl_ref = round(abs(atm_delta) * dist, 1) if atm_delta else None
         # real rupee risk if the hard stop hits, and reward if it decays to target
         rupee_risk_maxsl = round(maxsl_pts * qty) if (maxsl_pts and qty) else None
         reward_rs = round((otm_prem - EXPIRY_OTM_TARGET_PREMIUM) * qty) if (otm_prem and qty) else None
@@ -1075,9 +1077,9 @@ def log_expiry_otm_plan(direction, iv_params, fyers_client):
               f" dir={direction} spot={round(spot, 1)} VIX={vix} range={round(rng, 0)}"
               f" | ATM={atm_strike}{cepe}(delta={atm_delta}) -> OTM_main={otm_strike}{cepe}"
               f" (delta={otm_delta} prem={otm_prem})"
-              f" | median5={median5} size_sl(medx{EXPIRY_SIZING_SL_MULT})={size_sl}"
-              f" lots={lots} qty={qty}"
-              f" | HARD_MAXSL: dist={round(dist, 0)} pts={maxsl_pts} price={maxsl_price}"
+              f" | median5={median5} size_sl(medx{EXPIRY_SIZING_SL_MULT})={size_sl} lots={lots} qty={qty}"
+              f" | HARD_MAXSL(medx{EXPIRY_MAXSL_MULT})={maxsl_pts} price={maxsl_price}"
+              f" (ref: delta x dist-to-strike={delta_sl_ref})"
               f" | RISK@maxSL=Rs{rupee_risk_maxsl}  REWARD@Rs{EXPIRY_OTM_TARGET_PREMIUM}=Rs{reward_rs}"
               f" breakeven_winrate={be_wr}%"
               f" | HEDGE=by-delta-no-snap + hedge-offset lots (phase2)")
