@@ -997,6 +997,77 @@ def log_expected_range(iv_params, fyers_client):
 
 
 # ============================================================
+# EXPIRY-OTM SHORT (0DTE) — PHASE 1: LOG-ONLY plan
+# ============================================================
+# On a Sensex weekly-expiry day, when a bull/bear signal fires, log what an OTM-short trade
+# WOULD look like instead of the normal near-ATM sell:
+#   range     = spot x VIX / 1587  (1-sigma)
+#   main sell = ATM +/- range  (BEAR -> ATM+range CE ; BULL -> ATM-range PE), 100-grid
+#   SL points = ATM_delta x distance(spot->OTM strike) x EXPIRY_SL_DISTANCE_FRAC  (premium rise
+#               if spot travels to the sold strike)
+#   target    = hold until the sold premium decays to EXPIRY_OTM_TARGET_PREMIUM (Rs 5)
+#   lots      = FIXED_RISK_PER_TRADE sized off SL points (short-leg-only here; the hedge offset
+#               that raises lot count comes in phase 2 with the delta hedge)
+# Fetches BOTH the new OTM main-leg delta (for sizing) and the ATM delta (for the SL calc).
+# LOG-ONLY: does NOT place or change any order — the normal ATM trade still runs. Phase 2 wires
+# this into real orders (hedge by delta with NO 500-snap, full sizing, Rs5/SL/reversal exit).
+EXPIRY_OTM_LOG_ENABLED = True
+EXPIRY_OTM_TARGET_PREMIUM = 5.0        # exit when the sold premium decays to this (Rs)
+EXPIRY_SL_DISTANCE_FRAC = 1.0          # SL = this fraction of (ATM_delta x distance-to-strike)
+
+
+def _is_sensex_expiry_today():
+    """True if today is the Sensex weekly expiry (strategy's own next-Thursday definition)."""
+    try:
+        return _get_next_thursday() == datetime.now().date()
+    except Exception:
+        return False
+
+
+def log_expiry_otm_plan(direction, iv_params, fyers_client):
+    """LOG-ONLY: compute + print the 0DTE OTM-short plan for a bull/bear signal. Never raises —
+    a data hiccup must never block the real entry that runs right after."""
+    try:
+        if not EXPIRY_OTM_LOG_ENABLED or not _is_sensex_expiry_today():
+            return
+        vix = iv_params.get("vix") if iv_params else None
+        spot = helper.manualLTP(helper.getIndexSpot(stock), fyers_client)
+        if not vix or not spot:
+            print("EXPIRY_OTM_PLAN: skipped (vix/spot unavailable)"); return
+        rng = spot * vix / VIX_RANGE_DIVISOR
+        atm_strike = int(round(spot / 100.0) * 100)
+        if direction == "BEAR":
+            cepe = "CE"; otm_strike = int(round((spot + rng) / 100.0) * 100)
+        else:
+            cepe = "PE"; otm_strike = int(round((spot - rng) / 100.0) * 100)
+        intExp = getSensexWeeklyExpiry()
+        atm_sym = getOptionFormatSensex(intExp, atm_strike, cepe)
+        otm_sym = getOptionFormatSensex(intExp, otm_strike, cepe)
+        # one greeks call -> (OTM main delta for sizing, ATM delta for the SL calc)
+        otm_delta, atm_delta = get_leg_deltas(otm_sym, atm_sym, fyers_client)
+        otm_prem = None
+        try:
+            otm_prem = helper.manualLTP(otm_sym, fyers_client)
+        except Exception:
+            pass
+        median5 = get_option_candle_range(otm_sym, fyers_client)
+        dist = abs(otm_strike - spot)
+        sl_pts = round(abs(atm_delta) * dist * EXPIRY_SL_DISTANCE_FRAC, 1) if atm_delta else None
+        sl_price = round(otm_prem + sl_pts, 1) if (otm_prem is not None and sl_pts) else None
+        lots_nohedge = int(FIXED_RISK_PER_TRADE / (sl_pts * LOT_SIZE)) if (sl_pts and sl_pts > 0) else None
+        print("EXPIRY_OTM_PLAN:"
+              f" dir={direction} spot={round(spot, 1)} VIX={vix} range={round(rng, 0)}"
+              f" | ATM={atm_strike}{cepe}(delta={atm_delta}) -> OTM_main={otm_strike}{cepe}"
+              f" (delta={otm_delta} prem={otm_prem})"
+              f" | dist={round(dist, 0)} SLpts={sl_pts} SLprice={sl_price}"
+              f" | median5={median5} targetPrem={EXPIRY_OTM_TARGET_PREMIUM}"
+              f" | lots(no-hedge)={lots_nohedge} (hedge offset raises this in phase2)"
+              f" | HEDGE=by-delta-no-snap (phase2)")
+    except Exception as e:
+        print("EXPIRY_OTM_PLAN_FAILED (non-fatal):", e)
+
+
+# ============================================================
 # SPREAD TYPE SELECTION: CREDIT vs DEBIT (Sensex weekly variant)
 # Based on 2 parameters: Premium-to-Move Ratio + IV Rank
 # DTE removed (always ≤7 for weekly = constant, no signal)
@@ -4502,6 +4573,10 @@ while x == 1:
             if bull_direction_ok and _dominance_ok_bull and slCount != MAX_SL_PER_DAY and dt1.hour <= 15 and SUPP_RES != "NOTRADEZONE" and st == 0 and choi_filter_bull and anchorLTP > SUPP_RES and IS_CONSECUTIVELY_2TIMES_PCR_INCREASED2:
                 print("In Bull trade, slCount = ", slCount, " (mode=", _entry_mode, ")")
 
+                # EXPIRY-OTM (0DTE) log-only plan — logs what an OTM-short would look like; the
+                # normal ATM trade below still runs (phase 1).
+                log_expiry_otm_plan("BULL", iv_params, fyers)
+
                 # LOGIC3 = observation only (log signal, no real trade). LOGIC1/LOGIC2 trade live.
                 if _entry_mode == "LOGIC3_CHOI_15PCT":
                     print("=" * 60)
@@ -4661,6 +4736,10 @@ while x == 1:
             # === BEAR ENTRY ===
             elif bear_direction_ok and _dominance_ok_bear and slCount != MAX_SL_PER_DAY and dt1.hour <= 15 and SUPP_RES != "NOTRADEZONE" and st == 0 and choi_filter_bear and anchorLTP < SUPP_RES and IS_CONSECUTIVELY_2TIMES_PCR_DECREASED2:
                 print("In Bear trade, slCount= ", slCount, " (mode=", _entry_mode, ")")
+
+                # EXPIRY-OTM (0DTE) log-only plan — logs what an OTM-short would look like; the
+                # normal ATM trade below still runs (phase 1).
+                log_expiry_otm_plan("BEAR", iv_params, fyers)
 
                 # LOGIC3 = observation only (log signal, no real trade). LOGIC1/LOGIC2 trade live.
                 if _entry_mode == "LOGIC3_CHOI_15PCT":
