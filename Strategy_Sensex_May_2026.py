@@ -483,7 +483,8 @@ DEPLOYABLE_CAPITAL_FRACTION = 0.97
 FALLBACK_CAPITAL = 800000        # ₹ — hardcoded deployable capital fallback
 
 def calc_lots_by_risk(effective_sl_points, main_premium=None, hedge_premium=None,
-                      main_range=None, hedge_range=None, main_delta=None, hedge_delta=None):
+                      main_range=None, hedge_range=None, main_delta=None, hedge_delta=None,
+                      risk_budget=None):
     """
     Return qty (lots x LOT_SIZE) sized so a SL-hit loses ~= FIXED_RISK_PER_TRADE NET of hedge.
 
@@ -576,7 +577,8 @@ def calc_lots_by_risk(effective_sl_points, main_premium=None, hedge_premium=None
     # fractional part is >= LOT_ROUNDUP_FRACTION (0.75), else floor. Worst case this risks
     # ~(1 - 0.75) = 0.25 lot of net SL over the budget — i.e. up to ~25% of one lot's net loss
     # above FIXED_RISK_PER_TRADE on an SL day. MAX_LOTS and the live margin cap still bound it.
-    raw_lots = FIXED_RISK_PER_TRADE / loss_per_lot
+    _budget = risk_budget if risk_budget else FIXED_RISK_PER_TRADE
+    raw_lots = _budget / loss_per_lot
     frac = raw_lots - int(raw_lots)
     lots = int(raw_lots) + 1 if frac >= LOT_ROUNDUP_FRACTION else int(raw_lots)
     lots = max(MIN_LOTS, min(lots, MAX_LOTS))
@@ -1015,6 +1017,8 @@ EXPIRY_OTM_LOG_ENABLED = True
 EXPIRY_OTM_LIVE = True                 # LIVE: on expiry day, place the OTM-short instead of the
                                        # normal ATM trade. Non-expiry days are unaffected.
 EXPIRY_OTM_TARGET_PREMIUM = 5.0        # exit when the sold premium decays to this (Rs)
+EXPIRY_RISK_PER_TRADE = 5000           # Rs risk budget for the EXPIRY OTM trade (vs FIXED_RISK on
+                                       # other days); lots sized so an SL at median x2 loses ~this
 EXPIRY_SIZING_SL_MULT = 2.0            # LOTS sized off OTM median x this (same base as normal trades)
 EXPIRY_MAXSL_MULT = 6.0                # HARD whole-day max-SL = OTM median x this (wider than sizing)
 # DESIGN NOTE (option A): lots are sized off OTM median x EXPIRY_SIZING_SL_MULT (2), but the actual
@@ -1063,7 +1067,7 @@ def log_expiry_otm_plan(direction, iv_params, fyers_client):
         # LOT SIZING: off OTM median x EXPIRY_SIZING_SL_MULT (2). Phase-1 short-leg-only (no hedge
         # offset yet); phase-2 hedge offset will raise lots.
         size_sl = round(median5 * EXPIRY_SIZING_SL_MULT, 1) if median5 else None
-        lots = int(FIXED_RISK_PER_TRADE / (size_sl * LOT_SIZE)) if (size_sl and size_sl > 0) else None
+        lots = int(EXPIRY_RISK_PER_TRADE / (size_sl * LOT_SIZE)) if (size_sl and size_sl > 0) else None
         qty = lots * LOT_SIZE if lots else None
         # HARD whole-day max-SL = OTM median x EXPIRY_MAXSL_MULT (6)
         maxsl_pts = round(median5 * EXPIRY_MAXSL_MULT, 1) if median5 else None
@@ -1164,7 +1168,8 @@ def takeEntryExpiryOTM(direction, intExpiry, fyers, papertrading):
         qty, assumedOffsetRatio = calc_lots_by_risk(
             size_sl, main_premium=entryPrice, hedge_premium=hedge_price,
             main_range=median5, hedge_range=hedge_range,
-            main_delta=otm_delta, hedge_delta=hedge_delta)
+            main_delta=otm_delta, hedge_delta=hedge_delta,
+            risk_budget=EXPIRY_RISK_PER_TRADE)
         maxsl_pts = round(median5 * EXPIRY_MAXSL_MULT)
         sl = round(entryPrice + maxsl_pts)            # credit: loss when premium RISES
         target = EXPIRY_OTM_TARGET_PREMIUM            # profit: premium decays to Rs 5
