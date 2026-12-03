@@ -4630,7 +4630,6 @@ while x == 1:
             # ONLY ACTIVE UNTIL THE FIRST TRAILING SL LOCKS IN (not ladderActive): once a ladder
             # rung is hit and SL is trailing in profit, exits are handed over to the ladder points.
             if (SMART_TARGET_EXIT_ENABLED and (st == 1 or st == 2) and not ladderActive
-                    and not isExpiryOtmTrade
                     and _smart_exit_entry_sr is not None and _smart_exit_entry_sr != "NOTRADEZONE"):
                 try:
                     _se_ce_sym = getOptionFormatSensex(intExpiry, int(_smart_exit_entry_sr), "CE")
@@ -4666,7 +4665,8 @@ while x == 1:
                               f"fresh_rise={_pcr_fresh_rise} fresh_fall={_pcr_fresh_fall}]")
                         if (_se_ready and _se_opp_pcr
                                 and _se_choi_pct < _smart_exit_prev_choi_pct
-                                and _se_oi_pct < _smart_exit_prev_oi_pct):
+                                and _se_oi_pct < _smart_exit_prev_oi_pct
+                                and not isExpiryOtmTrade):
                             print(f"SMART_TGT_EXIT: {'BULL' if st == 1 else 'BEAR'} trade — opposite PCR "
                                   f"+ both gaps shrinking at locked SR {int(_smart_exit_entry_sr)} "
                                   f"(choi {_smart_exit_prev_choi_pct}->{_se_choi_pct}, "
@@ -4695,6 +4695,15 @@ while x == 1:
                             _smart_exit_prev_choi_pct = None
                             _smart_exit_prev_oi_pct = None
                             continue
+                        elif (isExpiryOtmTrade and _se_ready and _se_opp_pcr
+                                and _se_choi_pct < _smart_exit_prev_choi_pct
+                                and _se_oi_pct < _smart_exit_prev_oi_pct):
+                            # EXPIRY: log-only (observation). The gaps-smart-exit condition is met
+                            # but we do NOT exit on expiry — just record what it WOULD have done.
+                            print(f"SMART_TGT_EXIT_OBSERVE (expiry, NOT acted): {'BULL' if st == 1 else 'BEAR'} "
+                                  f"trade — opposite PCR + both gaps shrinking at SR {int(_smart_exit_entry_sr)} "
+                                  f"(choi {_smart_exit_prev_choi_pct}->{_se_choi_pct}, "
+                                  f"oi {_smart_exit_prev_oi_pct}->{_se_oi_pct})")
                         # store this cycle's gaps as next cycle's baseline
                         _smart_exit_prev_choi_pct = _se_choi_pct
                         _smart_exit_prev_oi_pct = _se_oi_pct
