@@ -1014,7 +1014,9 @@ def log_expected_range(iv_params, fyers_client):
 # LOG-ONLY: does NOT place or change any order — the normal ATM trade still runs. Phase 2 wires
 # this into real orders (hedge by delta with NO 500-snap, full sizing, Rs5/SL/reversal exit).
 EXPIRY_OTM_LOG_ENABLED = True
-EXPIRY_OTM_LIVE = True                 # LIVE: on expiry day, place the OTM-short instead of the
+EXPIRY_OTM_LIVE = False                # OFF (2026-12-03): R:R ~1:10 on a 1-sigma OTM short. Expiry
+                                       # days now trade the NORMAL way; EXPIRY_OTM_PLAN still logs.
+                                       # When True: on expiry day, place the OTM-short instead of the
                                        # normal ATM trade. Non-expiry days are unaffected.
 EXPIRY_OTM_TARGET_PREMIUM = 5.0        # exit when the sold premium decays to this (Rs)
 EXPIRY_RISK_PER_TRADE = 5000           # Rs risk budget for the EXPIRY OTM trade (vs FIXED_RISK on
