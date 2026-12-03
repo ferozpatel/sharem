@@ -1019,6 +1019,9 @@ EXPIRY_OTM_LIVE = True                 # LIVE: on expiry day, place the OTM-shor
 EXPIRY_OTM_TARGET_PREMIUM = 5.0        # exit when the sold premium decays to this (Rs)
 EXPIRY_RISK_PER_TRADE = 5000           # Rs risk budget for the EXPIRY OTM trade (vs FIXED_RISK on
                                        # other days); lots sized so an SL at median x2 loses ~this
+# Entry logics that are OBSERVATION-ONLY (log the would-be signal, place NO real order) — on both
+# normal and expiry days. LOGIC2 trades live; LOGIC1 + LOGIC3 are observe-only.
+OBSERVE_ONLY_MODES = ("LOGIC1_MORNING_TRAP", "LOGIC3_CHOI_15PCT")
 EXPIRY_SIZING_SL_MULT = 2.0            # LOTS sized off OTM median x this (same base as normal trades)
 EXPIRY_MAXSL_MULT = 6.0                # HARD whole-day max-SL = OTM median x this (wider than sizing)
 # DESIGN NOTE (option A): lots are sized off OTM median x EXPIRY_SIZING_SL_MULT (2), but the actual
@@ -4724,7 +4727,7 @@ while x == 1:
                 # === EXPIRY 0DTE OTM-SHORT (LIVE) — replaces the normal ATM trade on expiry day.
                 # LOGIC3 stays observe-only (handled just below), so it is excluded here.
                 if (EXPIRY_OTM_LIVE and not OBSERVATION_MODE and _is_sensex_expiry_today()
-                        and _entry_mode != "LOGIC3_CHOI_15PCT"):
+                        and _entry_mode not in OBSERVE_ONLY_MODES):
                     _ok, sl, target, entryPremium, _em5 = takeEntryExpiryOTM(
                         "BULL", getSensexWeeklyExpiry(), fyers, papertrading)
                     if not _ok:
@@ -4749,10 +4752,11 @@ while x == 1:
                     _pcr_raw_series = []; _pcr_inc_winstreak = 0; _pcr_dec_winstreak = 0
                     continue
 
-                # LOGIC3 = observation only (log signal, no real trade). LOGIC1/LOGIC2 trade live.
-                if _entry_mode == "LOGIC3_CHOI_15PCT":
+                # OBSERVATION-ONLY logics (LOGIC1 + LOGIC3): log the signal, place no real trade.
+                # LOGIC2 trades live.
+                if _entry_mode in OBSERVE_ONLY_MODES:
                     print("=" * 60)
-                    print(f"LOGIC3_OBSERVE: WOULD_HAVE_ENTERED BULL (no real order — LOGIC3 is observation-only)")
+                    print(f"{_entry_mode}_OBSERVE: WOULD_HAVE_ENTERED BULL (no real order — observation-only)")
                     print(f"  FUT={FUT_LTP} SUPP_RES={SUPP_RES} CEchoi={suppResCeChOi} PEchoi={suppResPeChOi}")
                     print("=" * 60)
                     # No trade taken — mirror the "no trade yet" block so avgOiPcrList2 stays in
@@ -4916,7 +4920,7 @@ while x == 1:
                 # === EXPIRY 0DTE OTM-SHORT (LIVE) — replaces the normal ATM trade on expiry day.
                 # LOGIC3 stays observe-only (handled just below), so it is excluded here.
                 if (EXPIRY_OTM_LIVE and not OBSERVATION_MODE and _is_sensex_expiry_today()
-                        and _entry_mode != "LOGIC3_CHOI_15PCT"):
+                        and _entry_mode not in OBSERVE_ONLY_MODES):
                     _ok, sl, target, entryPremium, _em5 = takeEntryExpiryOTM(
                         "BEAR", getSensexWeeklyExpiry(), fyers, papertrading)
                     if not _ok:
@@ -4941,10 +4945,11 @@ while x == 1:
                     _pcr_raw_series = []; _pcr_inc_winstreak = 0; _pcr_dec_winstreak = 0
                     continue
 
-                # LOGIC3 = observation only (log signal, no real trade). LOGIC1/LOGIC2 trade live.
-                if _entry_mode == "LOGIC3_CHOI_15PCT":
+                # OBSERVATION-ONLY logics (LOGIC1 + LOGIC3): log the signal, place no real trade.
+                # LOGIC2 trades live.
+                if _entry_mode in OBSERVE_ONLY_MODES:
                     print("=" * 60)
-                    print(f"LOGIC3_OBSERVE: WOULD_HAVE_ENTERED BEAR (no real order — LOGIC3 is observation-only)")
+                    print(f"{_entry_mode}_OBSERVE: WOULD_HAVE_ENTERED BEAR (no real order — observation-only)")
                     print(f"  FUT={FUT_LTP} SUPP_RES={SUPP_RES} CEchoi={suppResCeChOi} PEchoi={suppResPeChOi}")
                     print("=" * 60)
                     # No trade taken — mirror the "no trade yet" block so avgOiPcrList2 stays in
